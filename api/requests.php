@@ -796,6 +796,29 @@ switch ($action) {
             }
         }
 
+        // Validasi khusus Repair setelah Teknisi dipilih: update status pengerjaan (in-progress / completed) hanya untuk teknisi terpilih (atau Manager FMD / Superadmin / Bendahara / Pemohon)
+        if ($type === 'Repair' && in_array($prevStatusBeforeUpdate, ['approved', 'in-progress', 'ready_for_user'], true) && in_array($newStatus, ['in-progress', 'completed'], true) && !$isSuperAdminUser && $callerRole !== 'bendahara') {
+            $stmtRepChk = $conn->prepare("SELECT user_id, technician_name FROM repair_requests WHERE id = ? LIMIT 1");
+            if ($stmtRepChk) {
+                $stmtRepChk->bind_param("i", $id);
+                $stmtRepChk->execute();
+                $repChkRow = $stmtRepChk->get_result()->fetch_assoc();
+                $stmtRepChk->close();
+
+                if ($repChkRow) {
+                    $assignedTechRaw = trim((string)($repChkRow['technician_name'] ?? ''));
+                    $isRepApplicant  = ((int)($repChkRow['user_id'] ?? 0) === $userId);
+                    $isMgrFmdCaller  = ($callerRole === 'managerfmd' || $callerUsername === '197707072025211067');
+
+                    if ($assignedTechRaw !== '' && strtoupper($assignedTechRaw) !== 'TANPA_TEKNISI' && !$isMgrFmdCaller && !($isRepApplicant && $newStatus === 'completed')) {
+                        if (!isCallerAssignedRepairTechnician($conn, $assignedTechRaw, (string)($_SESSION['username'] ?? ''), $callerEmpName)) {
+                            jsonResponse(false, "Pengajuan perbaikan ini ditugaskan kepada teknisi: {$assignedTechRaw}. Hanya teknisi yang dipilih yang dapat memperbarui status pengerjaan.");
+                        }
+                    }
+                }
+            }
+        }
+
         // Otomatisasi teks ketika Manajer Departemen Approve Item2 (waiting_manager_unit -> verified)
         if ($newStatus === 'verified' && empty($noteInput) && $type === 'Item2') {
             $noteInput = "Disetujui oleh Manajer Departemen. Diteruskan ke PIC Gudang untuk pemeriksaan & verifikasi barang.";
@@ -1191,12 +1214,20 @@ switch ($action) {
 
                         if ($techRow) {
                             $teamInfo = count($techList) > 1 ? " (Tim: $technicianName)" : "";
+                            $repStatusNow = strtolower(trim((string)($reqRow['status'] ?? 'pending')));
+                            $statusHintWa = in_array($repStatusNow, ['pending', 'waiting_manager_fmd', 'waiting_bod', 'waiting_ppk', 'waiting_manager_fad', 'approved_waiting_fund'], true)
+                                ? "_Catatan: Saat ini pengajuan masih dalam proses persetujuan. Anda akan menerima update otomatis saat pengajuan telah disetujui dan siap dikerjakan._"
+                                : "Mohon cek Dashboard SILATAS untuk memulai/memperbarui pengerjaan.";
+                            $statusHintTg = in_array($repStatusNow, ['pending', 'waiting_manager_fmd', 'waiting_bod', 'waiting_ppk', 'waiting_manager_fad', 'approved_waiting_fund'], true)
+                                ? "<i>Catatan: Saat ini pengajuan masih dalam proses persetujuan. Anda akan menerima update otomatis saat pengajuan telah disetujui dan siap dikerjakan.</i>"
+                                : "Mohon cek Dashboard SILATAS untuk memulai/memperbarui pengerjaan.";
+
                             if (!empty($techRow['whatsapp_number']) && function_exists('sendWhatsAppFonnte')) {
-                                $msgTech = "🛠️ *TUGAS PERBAIKAN BARU (TEKNISI)*\n\nHalo *$singleTech*,\nAnda telah ditugaskan untuk menangani pengajuan perbaikan *REP-$id*$teamInfo.\n\n*Pemohon:* $app\n*Jenis Perbaikan:* $repType\n*Lokasi:* $loc\n*Detail Kerusakan:* $issue\n*Prioritas:* $pri\n\nMohon cek Dashboard Anda untuk detail penugasan.";
+                                $msgTech = "🛠️ *PENUGASAN TEKNISI PERBAIKAN*\n\nHalo *$singleTech*,\nAnda telah dipilih sebagai teknisi pelaksana untuk pengajuan perbaikan *REP-$id*$teamInfo.\n\n*Pemohon:* $app\n*Jenis Perbaikan:* $repType\n*Lokasi:* $loc\n*Detail Kerusakan:* $issue\n*Prioritas:* $pri\n\n$statusHintWa";
                                 sendWhatsAppFonnte($msgTech, $techRow['whatsapp_number'], ['mode' => 'user']);
                             }
                             if (!empty($techRow['telegram_chat_id']) && function_exists('sendTelegramPHP')) {
-                                $msgTechTg = "🛠️ <b>TUGAS PERBAIKAN BARU (TEKNISI)</b>\n\nHalo <b>$singleTech</b>,\nAnda telah ditugaskan untuk menangani pengajuan perbaikan <b>REP-$id</b>$teamInfo.\n\n<b>Pemohon:</b> $app\n<b>Jenis Perbaikan:</b> $repType\n<b>Lokasi:</b> $loc\n<b>Detail Kerusakan:</b> $issue\n<b>Prioritas:</b> $pri\n\nMohon cek Dashboard Anda untuk detail penugasan.";
+                                $msgTechTg = "🛠️ <b>PENUGASAN TEKNISI PERBAIKAN</b>\n\nHalo <b>$singleTech</b>,\nAnda telah dipilih sebagai teknisi pelaksana untuk pengajuan perbaikan <b>REP-$id</b>$teamInfo.\n\n<b>Pemohon:</b> $app\n<b>Jenis Perbaikan:</b> $repType\n<b>Lokasi:</b> $loc\n<b>Detail Kerusakan:</b> $issue\n<b>Prioritas:</b> $pri\n\n$statusHintTg";
                                 sendTelegramPHP($msgTechTg, $techRow['telegram_chat_id']);
                             }
                         }

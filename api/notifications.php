@@ -5,9 +5,240 @@
  */
 
 /**
+ * Parse string nama teknisi perbaikan (mendukung delimiter '; ' maupun koma lama,
+ * termasuk nama bergelar yang mengandung koma seperti "Alfi Dwi Nugroho, A.Md").
+ */
+if (!function_exists('parseRepairTechnicianNames')) {
+    function parseRepairTechnicianNames(mysqli $conn, string $technicianName): array {
+        $raw = trim($technicianName);
+        if ($raw === '' || strtoupper($raw) === 'TANPA_TEKNISI') {
+            return [];
+        }
+
+        $knownNames = [];
+        $resEmp = $conn->query("SELECT full_name FROM employees ORDER BY CHAR_LENGTH(full_name) DESC");
+        if ($resEmp) {
+            while ($rowEmp = $resEmp->fetch_assoc()) {
+                $nm = trim((string)($rowEmp['full_name'] ?? ''));
+                if ($nm !== '') {
+                    $knownNames[] = $nm;
+                }
+            }
+        }
+
+        $fallbackNames = [
+            'Alfi Dwi Nugroho, A.Md',
+            'Indra Septian, A.Md',
+            'Agus Sujadi',
+            'SARIPUDIN',
+            'Saripudin',
+        ];
+        foreach ($fallbackNames as $fn) {
+            $exists = false;
+            foreach ($knownNames as $kn) {
+                if (strcasecmp($kn, $fn) === 0) {
+                    $exists = true;
+                    break;
+                }
+            }
+            if (!$exists) {
+                $knownNames[] = $fn;
+            }
+        }
+
+        usort($knownNames, static function ($a, $b) {
+            return strlen($b) <=> strlen($a);
+        });
+
+        $degreePattern = '/^(?:a\.?md(?:\.[a-z]+)?|s\.?(?:kom|e|t|pd|si|sos|h|p|pi|pt|hut|tp|gz|farm)|m\.?(?:kom|m|t|si|pd|sc)|ph\.?d|dr|ir)\.?$/i';
+        $chunks = preg_split('/[;|]+/', $raw);
+        $result = [];
+        $seenLower = [];
+
+        $addUnique = static function (string $name) use (&$result, &$seenLower) {
+            $clean = trim($name);
+            if ($clean === '' || strtoupper($clean) === 'TANPA_TEKNISI') {
+                return;
+            }
+            $key = strtolower($clean);
+            if (!isset($seenLower[$key])) {
+                $seenLower[$key] = true;
+                $result[] = $clean;
+            }
+        };
+
+        foreach ($chunks as $chunk) {
+            $chunk = trim((string)$chunk);
+            if ($chunk === '' || strtoupper($chunk) === 'TANPA_TEKNISI') {
+                continue;
+            }
+
+            $matchedExact = null;
+            foreach ($knownNames as $kn) {
+                if (strcasecmp($chunk, $kn) === 0) {
+                    $matchedExact = $kn;
+                    break;
+                }
+            }
+            if ($matchedExact !== null) {
+                $addUnique($matchedExact);
+                continue;
+            }
+
+            $remaining = $chunk;
+            foreach ($knownNames as $kn) {
+                $pattern = '/(^|[\s,;]+)' . preg_quote($kn, '/') . '(?=$|[\s,;]+)/i';
+                if (preg_match($pattern, $remaining)) {
+                    $addUnique($kn);
+                    $remaining = (string)preg_replace($pattern, '$1,', $remaining);
+                }
+            }
+
+            foreach (explode(',', $remaining) as $part) {
+                $part = trim($part);
+                if ($part === '' || strtoupper($part) === 'TANPA_TEKNISI') {
+                    continue;
+                }
+                if (preg_match($degreePattern, $part)) {
+                    continue;
+                }
+                $addUnique($part);
+            }
+        }
+
+        return $result;
+    }
+}
+
+/**
+ * Ambil data teknisi pelaksana yang ditugaskan pada pengajuan perbaikan beserta kontak WA/Telegram-nya.
+ */
+if (!function_exists('getAssignedRepairTechniciansData')) {
+    function getAssignedRepairTechniciansData(mysqli $conn, int $repairId): array {
+        $info = [
+            'raw'               => '',
+            'has_specific_tech' => false,
+            'is_tanpa_teknisi'  => false,
+            'names'             => [],
+            'nips'              => [],
+            'whatsapp_numbers'  => [],
+            'telegram_ids'      => [],
+        ];
+        if ($repairId <= 0) {
+            return $info;
+        }
+
+        $stmt = $conn->prepare("SELECT technician_name FROM repair_requests WHERE id = ? LIMIT 1");
+        if (!$stmt) {
+            return $info;
+        }
+        $stmt->bind_param("i", $repairId);
+        $stmt->execute();
+        $row = $stmt->get_result()->fetch_assoc();
+        $stmt->close();
+
+        $raw = trim((string)($row['technician_name'] ?? ''));
+        $info['raw'] = $raw;
+        if ($raw === '') {
+            return $info;
+        }
+        if (strtoupper($raw) === 'TANPA_TEKNISI') {
+            $info['is_tanpa_teknisi'] = true;
+            return $info;
+        }
+
+        $parsedNames = parseRepairTechnicianNames($conn, $raw);
+        if (empty($parsedNames)) {
+            return $info;
+        }
+
+        $info['has_specific_tech'] = true;
+        $info['names'] = $parsedNames;
+
+        $stmtTech = $conn->prepare("
+            SELECT e.nip_nik, e.full_name, u.whatsapp_number, u.telegram_chat_id
+            FROM employees e
+            LEFT JOIN users u ON u.employee_id = e.id
+            WHERE UPPER(TRIM(e.full_name)) = UPPER(TRIM(?)) OR TRIM(e.nip_nik) = TRIM(?)
+            ORDER BY (u.whatsapp_number IS NOT NULL AND u.whatsapp_number != '') DESC, u.id ASC
+            LIMIT 1
+        ");
+        if ($stmtTech) {
+            foreach ($parsedNames as $singleTech) {
+                $stmtTech->bind_param("ss", $singleTech, $singleTech);
+                $stmtTech->execute();
+                if ($tRow = $stmtTech->get_result()->fetch_assoc()) {
+                    if (!empty($tRow['nip_nik'])) {
+                        $info['nips'][] = trim((string)$tRow['nip_nik']);
+                    }
+                    if (!empty($tRow['whatsapp_number'])) {
+                        $info['whatsapp_numbers'][] = trim((string)$tRow['whatsapp_number']);
+                    }
+                    if (!empty($tRow['telegram_chat_id'])) {
+                        $info['telegram_ids'][] = trim((string)$tRow['telegram_chat_id']);
+                    }
+                }
+            }
+            $stmtTech->close();
+        }
+
+        $info['nips']             = array_values(array_unique($info['nips']));
+        $info['whatsapp_numbers'] = array_values(array_unique($info['whatsapp_numbers']));
+        $info['telegram_ids']     = array_values(array_unique($info['telegram_ids']));
+        return $info;
+    }
+}
+
+/**
+ * Cek apakah user pemanggil (berdasarkan NIP atau Nama Lengkap) termasuk teknisi yang dipilih pada Repair.
+ */
+if (!function_exists('isCallerAssignedRepairTechnician')) {
+    function isCallerAssignedRepairTechnician(mysqli $conn, ?string $assignedTechRaw, string $callerNip, string $callerFullName): bool {
+        $raw = trim((string)$assignedTechRaw);
+        if ($raw === '' || strtoupper($raw) === 'TANPA_TEKNISI') {
+            return false;
+        }
+        $parsed = parseRepairTechnicianNames($conn, $raw);
+        if (empty($parsed)) {
+            return false;
+        }
+        $cNip  = trim($callerNip);
+        $cName = strtoupper(trim($callerFullName));
+
+        foreach ($parsed as $pName) {
+            if ($cName !== '' && strtoupper(trim($pName)) === $cName) {
+                return true;
+            }
+            if ($cNip !== '' && $pName === $cNip) {
+                return true;
+            }
+        }
+
+        if ($cNip !== '') {
+            $stmt = $conn->prepare("SELECT full_name FROM employees WHERE TRIM(nip_nik) = ? LIMIT 1");
+            if ($stmt) {
+                $stmt->bind_param("s", $cNip);
+                $stmt->execute();
+                if ($r = $stmt->get_result()->fetch_assoc()) {
+                    $empFull = strtoupper(trim((string)($r['full_name'] ?? '')));
+                    foreach ($parsed as $pName) {
+                        if ($empFull !== '' && strtoupper(trim($pName)) === $empFull) {
+                            $stmt->close();
+                            return true;
+                        }
+                    }
+                }
+                $stmt->close();
+            }
+        }
+        return false;
+    }
+}
+
+/**
  * Kirim notifikasi WA ke Approver berdasarkan status
  */
-function notifyApprovers($conn, $newStatus, $type, $id, $msg) {
+function notifyApprovers($conn, $newStatus, $type, $id, $msg, string $actorName = '') {
     if (!function_exists('sendWhatsAppFonnte')) return;
 
     $waMsg = str_replace(['<b>','</b>','<i>','</i>'], ['*','*','_','_'], $msg);
@@ -25,7 +256,7 @@ function notifyApprovers($conn, $newStatus, $type, $id, $msg) {
         'Item2'   => 'BRG'
     ];
     $code = $typeCodes[$type] ?? 'REQ';
-    $approvableStatuses = ['pending', 'waiting_manager_unit', 'verified', 'waiting_manager_fmd', 'waiting_manager_fad', 'waiting_ppk', 'waiting_bod', 'approved_waiting_fund', 'approved', 'ready_for_user'];
+    $approvableStatuses = ['pending', 'waiting_manager_unit', 'verified', 'waiting_manager_fmd', 'waiting_manager_fad', 'waiting_ppk', 'waiting_bod', 'approved_waiting_fund', 'approved', 'ready_for_user', 'in-progress'];
     
     if (in_array($newStatus, $approvableStatuses)) {
         if ($newStatus === 'waiting_manager_unit' || ($newStatus === 'pending' && $type === 'Item2')) {
@@ -36,8 +267,8 @@ function notifyApprovers($conn, $newStatus, $type, $id, $msg) {
             $promptTg = "\n<i>Silakan PIC Gudang memeriksa daftar barang melalui Web SILATAS untuk diteruskan ke Manager FMD:</i>\nhttps://silatas.biotrop.org/\n\n<b>Atau balas pesan ini untuk meneruskan ke Manager FMD:</b>\nSETUJU {$code}-{$id}";
         } else if ($newStatus === 'pending') {
             if ($type === 'Repair') {
-                $promptWa = "\n_Maaf, pengajuan Perbaikan (Repair) tidak dapat diproses via WhatsApp karena memerlukan pemilihan Metode Penanganan dan pengeluaran Sparepart/Barang. Silakan login ke Dashboard Web SILATAS untuk memprosesnya._";
-                $promptTg = "\n<i>Maaf, pengajuan Perbaikan (Repair) tidak dapat diproses via Telegram karena memerlukan pemilihan Metode Penanganan dan pengeluaran Sparepart/Barang. Silakan login ke Dashboard Web SILATAS untuk memprosesnya.</i>";
+                $promptWa = "\n_Catatan: Pengajuan Perbaikan (Repair) berstatus Pending tidak dapat diproses 'SETUJU' via WhatsApp karena harus memilih Opsi Perbaikan & Teknisi Pelaksana melalui Dashboard Web SILATAS._";
+                $promptTg = "\n<i>Catatan: Pengajuan Perbaikan (Repair) berstatus Pending tidak dapat diproses 'SETUJU' via Telegram karena harus memilih Opsi Perbaikan & Teknisi Pelaksana melalui Dashboard Web SILATAS.</i>";
             } else {
                 $promptWa = "\n*Untuk meneruskan ke Manager FMD, balas:*\nSETUJU {$code}-{$id}";
                 $promptTg = "\n<b>Untuk meneruskan ke Manager FMD, balas:</b>\nSETUJU {$code}-{$id}";
@@ -59,8 +290,8 @@ function notifyApprovers($conn, $newStatus, $type, $id, $msg) {
                 $promptWa = "\n_Pengajuan disetujui Manager FMD. Silakan PIC Gudang menyiapkan barang dan mengubah status menjadi READY FOR USER di Web SILATAS:_\nhttps://silatas.biotrop.org/";
                 $promptTg = "\n<i>Pengajuan disetujui Manager FMD. Silakan PIC Gudang menyiapkan barang dan mengubah status menjadi READY FOR USER di Web SILATAS:</i>\nhttps://silatas.biotrop.org/";
             } else if ($type === 'Repair') {
-                $promptWa = "\n_Pengajuan Perbaikan telah disetujui. Silakan PIC memproses pelaksanaan perbaikan (In-Progress) melalui Web SILATAS:_\nhttps://silatas.biotrop.org/\n\n*Atau balas pesan ini untuk memulai pengerjaan:*\nSETUJU {$code}-{$id}";
-                $promptTg = "\n<i>Pengajuan Perbaikan telah disetujui. Silakan PIC memproses pelaksanaan perbaikan (In-Progress) melalui Web SILATAS:</i>\nhttps://silatas.biotrop.org/\n\n<b>Atau balas pesan ini untuk memulai pengerjaan:</b>\nSETUJU {$code}-{$id}";
+                $promptWa = "\n_Pengajuan Perbaikan telah disetujui. Silakan Teknisi Pelaksana memulai pengerjaan (In-Progress) melalui Web SILATAS:_\nhttps://silatas.biotrop.org/\n\n*Atau balas pesan ini untuk memulai pengerjaan:*\nSETUJU {$code}-{$id}";
+                $promptTg = "\n<i>Pengajuan Perbaikan telah disetujui. Silakan Teknisi Pelaksana memulai pengerjaan (In-Progress) melalui Web SILATAS:</i>\nhttps://silatas.biotrop.org/\n\n<b>Atau balas pesan ini untuk memulai pengerjaan:</b>\nSETUJU {$code}-{$id}";
             } else if ($type === 'Vehicle') {
                 $promptWa = "\n_Pengajuan kendaraan disetujui Manager FMD. Silakan PIC memproses pengecekan kesiapan dan mengubah status menjadi READY FOR USER melalui Web:_\nhttps://silatas.biotrop.org/\n\n*Atau balas pesan ini dengan format:*\nSIAP {$code}-{$id}";
                 $promptTg = "\n<i>Pengajuan kendaraan disetujui Manager FMD. Silakan PIC memproses pengecekan kesiapan dan mengubah status menjadi READY FOR USER melalui Web:</i>\nhttps://silatas.biotrop.org/\n\n<b>Atau balas WhatsApp dengan format:</b>\nSIAP {$code}-{$id}";
@@ -68,6 +299,9 @@ function notifyApprovers($conn, $newStatus, $type, $id, $msg) {
                 $promptWa = "\nuntuk memproses pengecekan kesiapan dan mengubah status menjadi \"READY FOR USER\", silakan proses melalui Web: https://silatas.biotrop.org/";
                 $promptTg = "\nuntuk memproses pengecekan kesiapan dan mengubah status menjadi \"READY FOR USER\", silakan proses melalui Web: https://silatas.biotrop.org/";
             }
+        } else if ($newStatus === 'in-progress' && $type === 'Repair') {
+            $promptWa = "\n_Pengerjaan perbaikan sedang berlangsung (In-Progress). Jika perbaikan telah tuntas, balas pesan ini dengan format:_\n*SELESAI {$code}-{$id}*";
+            $promptTg = "\n<i>Pengerjaan perbaikan sedang berlangsung (In-Progress). Jika perbaikan telah tuntas, balas pesan ini dengan format:</i>\n<b>SELESAI {$code}-{$id}</b>";
         } else {
             $promptWa = "\n*Untuk memproses pengajuan ini, balas:*\nSETUJU {$code}-{$id}";
             $promptTg = "\n<b>Untuk memproses pengajuan ini, balas:</b>\nSETUJU {$code}-{$id}";
@@ -145,11 +379,48 @@ function notifyApprovers($conn, $newStatus, $type, $id, $msg) {
         'Repair'    => ['198605082025211053', '197212162014091003', '198902222025211044', '16268000027'] // Alfi, Agus Sujadi, Indra, Saripudin
     ];
 
-    // Target PIC untuk tipe umum atau tahap PIC Item2
+    // Target PIC untuk tipe umum, tahap PIC Item2, atau Teknisi Terpilih khusus Repair
     $shouldNotifyPIC = false;
     if ($type === 'Item2') {
         if (in_array($newStatus, ['verified', 'approved', 'ready_for_user'])) {
             $shouldNotifyPIC = true;
+        }
+    } elseif ($type === 'Repair') {
+        if ($newStatus === 'pending') {
+            // Tahap awal (belum ada teknisi dipilih): infokan ke seluruh PIC Perbaikan untuk pilih opsi & teknisi di Web
+            $shouldNotifyPIC = true;
+        } elseif (in_array($newStatus, ['approved', 'in-progress', 'completed', 'rejected', 'canceled', 'cancelled'], true) && empty($_POST['skip_tech_notif'])) {
+            // Jika sudah ada teknisi yang dipilih, kirim update status HANYA ke teknisi yang dipilih tersebut
+            $techData = getAssignedRepairTechniciansData($conn, (int)$id);
+            if ($techData['has_specific_tech']) {
+                // Jangan kirim ke teknisi jika teknisi itu sendiri yang baru saja mengubah status (misal menandai selesai)
+                $actorUpper = strtoupper(trim($actorName));
+                foreach ($techData['names'] as $idxName) {
+                    if ($actorUpper !== '' && strtoupper(trim($idxName)) === $actorUpper) {
+                        continue;
+                    }
+                    $stmtSingle = $conn->prepare("
+                        SELECT u.whatsapp_number, u.telegram_chat_id
+                        FROM employees e
+                        INNER JOIN users u ON u.employee_id = e.id
+                        WHERE UPPER(TRIM(e.full_name)) = UPPER(TRIM(?)) OR TRIM(e.nip_nik) = TRIM(?)
+                        ORDER BY (u.whatsapp_number IS NOT NULL AND u.whatsapp_number != '') DESC, u.id ASC
+                        LIMIT 1
+                    ");
+                    if ($stmtSingle) {
+                        $stmtSingle->bind_param("ss", $idxName, $idxName);
+                        $stmtSingle->execute();
+                        if ($sRow = $stmtSingle->get_result()->fetch_assoc()) {
+                            if (!empty($sRow['whatsapp_number'])) $targetNumbers[] = $sRow['whatsapp_number'];
+                            if (!empty($sRow['telegram_chat_id'])) $targetTelegramIds[] = $sRow['telegram_chat_id'];
+                        }
+                        $stmtSingle->close();
+                    }
+                }
+            } elseif (!$techData['is_tanpa_teknisi'] && $newStatus === 'approved') {
+                // Fallback hanya jika belum ada teknisi sama sekali saat approved
+                $shouldNotifyPIC = true;
+            }
         }
     } else {
         if ($newStatus === 'pending' || $newStatus === 'approved') {
@@ -705,7 +976,7 @@ function notifyStatusUpdate($conn, $table, $id, $newStatus, $noteInput, $actorNa
             $msgApprover .= "<i>Mohon cek Dashboard Admin untuk review/tindakan.</i>";
         }
         
-        notifyApprovers($conn, $newStatus, $type, $id, $msgApprover);
+        notifyApprovers($conn, $newStatus, $type, $id, $msgApprover, (string)$actorName);
     }
 }
 

@@ -654,6 +654,21 @@ function isTechnicianSelected(reqTechName, empOrName, employees = allEmployees) 
   return parseRepairTechnicians(raw, employees).some(t => t.toLowerCase() === empName);
 }
 
+function hasSpecificRepairTechnician(reqTechName) {
+  const raw = String(reqTechName || '').trim();
+  return raw !== '' && raw.toUpperCase() !== 'TANPA_TEKNISI';
+}
+
+function isCurrentAdminAssignedTechnician(reqTechName, employees = allEmployees) {
+  if (!hasSpecificRepairTechnician(reqTechName)) return false;
+  if (isTechnicianSelected(reqTechName, ADMIN_NAME, employees)) return true;
+  const myEmp = (Array.isArray(employees) ? employees : []).find(e => String(e.nip_nik || '').trim() === String(ADMIN_USERNAME || '').trim());
+  if (myEmp && isTechnicianSelected(reqTechName, myEmp.full_name, employees)) return true;
+  const myCfg = REPAIR_TECHNICIAN_CONFIG.find(c => c.nip === String(ADMIN_USERNAME || '').trim());
+  if (myCfg && isTechnicianSelected(reqTechName, myCfg.name, employees)) return true;
+  return false;
+}
+
 // Admin Calendar State
 window._adminCalYear     = new Date().getFullYear();
 window._adminCalMonth    = new Date().getMonth();
@@ -3283,20 +3298,34 @@ function renderDetailPengajuanTinjau() {
         <button class="btn btn-warning btn-full" onclick="doDisburseRepair(${req.id})" style="margin-bottom:1rem;">💰 Cairkan Dana & Mulai Kerja</button>
         <a href="${BASE_URL}api/print_pum.php?id=${req.id}" target="_blank" class="btn btn-outline btn-full" style="display:block;text-align:center;">🖨️ Cetak PUM (PDF)</a>
       </div>`;
-    } else if (req.status === 'approved' && (isPIC || isSuperAdmin)) {
-      actionBtns = `<div style="display:flex;flex-direction:column;gap:.75rem;">
-        <div style="background:#ecfdf5;border:1px solid #a7f3d0;padding:.9rem 1rem;border-radius:.5rem;font-size:.82rem;color:#065f46;">
-          <strong>✅ Pengajuan Perbaikan Telah Disetujui.</strong><br>Silakan PIC/Teknisi memulai proses pengerjaan perbaikan (<b>In-Progress</b>) atau tandai selesai jika pekerjaan sudah tuntas.
-        </div>
-        <a href="${BASE_URL}api/print_pum.php?id=${req.id}" target="_blank" class="btn btn-outline btn-full" style="display:block;text-align:center;">🖨️ Cetak PUM (PDF)</a>
-        <button class="btn btn-primary btn-full" onclick="updateStatus(${req.id},'Repair','in-progress')">🛠️ Mulai Pengerjaan Perbaikan</button>
-        <button class="btn btn-success btn-full" onclick="updateStatus(${req.id},'Repair','completed')">✓ Tandai Selesai</button>
-      </div>`;
-    } else if ((req.status === 'in-progress' || req.status === 'ready_for_user') && (isPIC || isSuperAdmin)) {
-      actionBtns = `
-        <a href="${BASE_URL}api/print_pum.php?id=${req.id}" target="_blank" class="btn btn-outline btn-full" style="display:block;text-align:center;margin-bottom:1rem;">🖨️ Cetak PUM (PDF)</a>
-        <button class="btn btn-primary btn-full" onclick="updateStatus(${req.id},'Repair','completed')">✓ Tandai Selesai</button>
-      `;
+    } else if (req.status === 'approved' && (isPIC || isSuperAdmin || isManagerFMD)) {
+      const hasChosenTech = hasSpecificRepairTechnician(req.technician_name);
+      const canActTech    = !hasChosenTech || isCurrentAdminAssignedTechnician(req.technician_name, allEmployees) || isManagerFMD || isSuperAdmin;
+      if (canActTech) {
+        actionBtns = `<div style="display:flex;flex-direction:column;gap:.75rem;">
+          <div style="background:#ecfdf5;border:1px solid #a7f3d0;padding:.9rem 1rem;border-radius:.5rem;font-size:.82rem;color:#065f46;">
+            <strong>✅ Pengajuan Perbaikan Telah Disetujui.</strong><br>Silakan Teknisi Pelaksana memulai proses pengerjaan perbaikan (<b>In-Progress</b>) atau tandai selesai jika pekerjaan sudah tuntas.
+          </div>
+          <a href="${BASE_URL}api/print_pum.php?id=${req.id}" target="_blank" class="btn btn-outline btn-full" style="display:block;text-align:center;">🖨️ Cetak PUM (PDF)</a>
+          <button class="btn btn-primary btn-full" onclick="updateStatus(${req.id},'Repair','in-progress')">🛠️ Mulai Pengerjaan Perbaikan</button>
+          <button class="btn btn-success btn-full" onclick="updateStatus(${req.id},'Repair','completed')">✓ Tandai Selesai</button>
+        </div>`;
+      } else {
+        picMessage = reminderBox('🛠️', 'Ditugaskan kepada Teknisi Terpilih',
+          `Pengajuan perbaikan ini ditugaskan kepada teknisi: <b>${req.technician_name}</b>. Update status pengerjaan selanjutnya dilakukan oleh teknisi yang dipilih.`);
+      }
+    } else if ((req.status === 'in-progress' || req.status === 'ready_for_user') && (isPIC || isSuperAdmin || isManagerFMD)) {
+      const hasChosenTech = hasSpecificRepairTechnician(req.technician_name);
+      const canActTech    = !hasChosenTech || isCurrentAdminAssignedTechnician(req.technician_name, allEmployees) || isManagerFMD || isSuperAdmin;
+      if (canActTech) {
+        actionBtns = `
+          <a href="${BASE_URL}api/print_pum.php?id=${req.id}" target="_blank" class="btn btn-outline btn-full" style="display:block;text-align:center;margin-bottom:1rem;">🖨️ Cetak PUM (PDF)</a>
+          <button class="btn btn-primary btn-full" onclick="updateStatus(${req.id},'Repair','completed')">✓ Tandai Selesai</button>
+        `;
+      } else {
+        picMessage = reminderBox('🛠️', 'Sedang Dikerjakan oleh Teknisi Terpilih',
+          `Perbaikan ini sedang dikerjakan oleh teknisi: <b>${req.technician_name}</b>. Konfirmasi selesai dilakukan oleh teknisi yang dipilih.`);
+      }
     } else {
       picMessage = reminderBox('⏳', 'Menunggu Proses',
         `Pengajuan sedang dalam tahap: <b>${getStatusLabel(req.status)}</b>. Tidak ada tindakan yang tersedia untuk peran Anda saat ini.`);
@@ -3903,7 +3932,7 @@ async function loadRABView(requestId) {
 }
 
 // ===== UPDATE STATUS =====
-async function updateStatus(id, type, newStatus) {
+async function updateStatus(id, type, newStatus, extraPayload = {}) {
   const note     = (document.getElementById('admin-note') || {}).value || '';
   
   if ((newStatus === 'canceled' || newStatus === 'rejected') && note.trim() === '') {
@@ -3913,7 +3942,7 @@ async function updateStatus(id, type, newStatus) {
 
   const prevNote = currentRequestNote;
   const res = await apiPost(API_BASE + 'requests.php', {
-    action: 'update_status', id, type, status: newStatus, note, prev_note: prevNote
+    action: 'update_status', id, type, status: newStatus, note, prev_note: prevNote, ...extraPayload
   });
   if (res.success) {
     Toast.success(`Status berhasil diubah menjadi: ${newStatus}`);
@@ -3970,7 +3999,7 @@ async function doDisburseRepair(id) {
   if (noteEl) {
     noteEl.value = `Dana dicairkan. Pekerja: ${worker}. ` + (noteEl.value || '');
   }
-  await updateStatus(id, 'Repair', 'in-progress');
+  await updateStatus(id, 'Repair', 'in-progress', { skip_tech_notif: 1 });
 }
 
 function onTechnicianCheckboxChange(el) {
@@ -4827,7 +4856,40 @@ async function approveRABtoSupervisor(id) {
 }
 
 // ===== RAB MODAL =====
-function openRABModal(jenis = 'Tidak memungkinkan dikerjakan sendiri (pihak ketiga/vendor)') {
+async function syncPendingRepairTechnicianBeforeOption(requireAny = true, defaultTanpaIfEmpty = false) {
+  const checked = Array.from(document.querySelectorAll('input[name="assign_technician_checkbox"]:checked')).map(cb => cb.value.trim()).filter(Boolean);
+  let techName = '';
+  if (checked.length > 0) {
+    techName = checked.includes('TANPA_TEKNISI') ? 'TANPA_TEKNISI' : checked.join('; ');
+  } else if (currentDetailReq && currentDetailReq.technician_name) {
+    techName = String(currentDetailReq.technician_name).trim();
+  } else if (defaultTanpaIfEmpty) {
+    techName = 'TANPA_TEKNISI';
+  }
+
+  if (requireAny && !techName) {
+    Toast.error('Silakan pilih Teknisi / Pelaksana terlebih dahulu pada kotak di atas sebelum memilih opsi perbaikan!');
+    return false;
+  }
+
+  if (techName && currentDetailReq && String(currentDetailReq.technician_name || '').trim() !== techName) {
+    const res = await apiPost(API_BASE + 'requests.php', {
+      action: 'update_repair_assignment',
+      id: currentDetailReq.id,
+      technician_name: techName
+    });
+    if (!res.success) {
+      Toast.error(res.message || 'Gagal menyimpan penugasan teknisi.');
+      return false;
+    }
+    currentDetailReq.technician_name = techName;
+  }
+  return true;
+}
+
+async function openRABModal(jenis = 'Tidak memungkinkan dikerjakan sendiri (pihak ketiga/vendor)') {
+  const ok = await syncPendingRepairTechnicianBeforeOption(false, true);
+  if (!ok) return;
   rabItems = [];
   const el = document.getElementById('rab-jenis');
   if (el) el.value = jenis;
@@ -4916,7 +4978,9 @@ function toggleGudangItems(val) {
   }
 }
 
-function openGudangModal(id) {
+async function openGudangModal(id) {
+  const ok = await syncPendingRepairTechnicianBeforeOption(true, false);
+  if (!ok) return;
   gudangItems = [];
   grItems = [];
   document.getElementById('gudang-note').value = '';

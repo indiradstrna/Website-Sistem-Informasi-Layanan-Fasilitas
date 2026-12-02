@@ -319,12 +319,12 @@ if ($table === 'item_requests') {
         }
     }
 } else if ($currentStatus === 'pending') {
+    if ($typeCode === 'REP') {
+        sendWhatsAppFonnte("Maaf, pengajuan Perbaikan (*REP-$reqId*) yang masih berstatus *Pending* tidak dapat diproses via WhatsApp karena harus memilih *Opsi Perbaikan* dan *Teknisi Pelaksana* terlebih dahulu melalui Dashboard Web SILATAS.", $sender, ['mode' => 'reply']);
+        http_response_code(200);
+        exit;
+    }
     if ($isPIC) {
-        if ($typeCode === 'REP') {
-            sendWhatsAppFonnte("Maaf, pengajuan Perbaikan (Repair) tidak dapat diproses via WhatsApp karena memerlukan pemilihan Metode Penanganan dan pengeluaran Sparepart/Barang. Silakan login ke Dashboard Web SILATAS untuk memprosesnya.", $sender, ['mode' => 'reply']);
-            http_response_code(200);
-            exit;
-        }
         if ($actionType === 'TOLAK') {
             sendWhatsAppFonnte("Maaf, PIC tidak dapat menolak pengajuan. Semua pengajuan harus diteruskan ke Manager FMD. Balas SETUJU untuk meneruskan.", $sender, ['mode' => 'reply']);
             http_response_code(200);
@@ -405,16 +405,41 @@ if ($table === 'item_requests') {
     }
 
     if ($typeCode === 'REP') {
+        $techInfo       = getAssignedRepairTechniciansData($conn, $reqId);
+        $hasChosenTech  = !empty($techInfo['has_specific_tech']);
+        $isAssignedTech = $hasChosenTech && isCallerAssignedRepairTechnician($conn, $techInfo['raw'], (string)$username, $callerEmpName);
+
         if ($currentStatus === 'approved') {
-            if ($isPIC || $role === 'superadmin') {
-                $canProcess = true;
-                $nextStatusApprove = 'in-progress';
-            } else if ($isApplicant && in_array($actionTypeRaw, ['SELESAI', 'COMPLETED'], true)) {
+            if ($isApplicant && in_array($actionTypeRaw, ['SELESAI', 'COMPLETED'], true)) {
                 $canProcess = true;
                 $nextStatusApprove = 'completed';
+            } elseif ($hasChosenTech) {
+                if ($isAssignedTech || $role === 'superadmin' || $isManagerFMD) {
+                    $canProcess = true;
+                    $nextStatusApprove = 'in-progress';
+                } else {
+                    sendWhatsAppFonnte("Maaf, pengajuan perbaikan *REP-$reqId* telah ditugaskan kepada teknisi: *{$techInfo['raw']}*. Update status pengerjaan hanya dapat dilakukan oleh teknisi yang dipilih.", $sender, ['mode' => 'reply']);
+                    http_response_code(200);
+                    exit;
+                }
+            } elseif ($isPIC || $role === 'superadmin' || $isManagerFMD) {
+                $canProcess = true;
+                $nextStatusApprove = 'in-progress';
             }
         } else if (in_array($currentStatus, ['in-progress', 'ready_for_user'], true)) {
-            if ($isPIC || $role === 'superadmin' || $isApplicant) {
+            if ($isApplicant || $role === 'superadmin' || $isManagerFMD) {
+                $canProcess = true;
+                $nextStatusApprove = 'completed';
+            } elseif ($hasChosenTech) {
+                if ($isAssignedTech) {
+                    $canProcess = true;
+                    $nextStatusApprove = 'completed';
+                } else {
+                    sendWhatsAppFonnte("Maaf, pengajuan perbaikan *REP-$reqId* sedang dikerjakan oleh teknisi: *{$techInfo['raw']}*. Hanya teknisi yang dipilih atau pemohon yang dapat menandai selesai.", $sender, ['mode' => 'reply']);
+                    http_response_code(200);
+                    exit;
+                }
+            } elseif ($isPIC) {
                 $canProcess = true;
                 $nextStatusApprove = 'completed';
             }
