@@ -17,7 +17,7 @@ if (!defined('BASE_URL')) {
     define('BASE_URL', '');
 }
 
-function renderSidebar(string $role, string $activeView, string $userName, string $basePath = '../', bool $isDriver = false): void {
+function renderSidebar(string $role, string $activeView, string $userName, string $basePath = '../', bool $isDriver = false, bool $isDeptManager = false): void {
     // ===== MENU CONFIG PER ROLE =====
     // Setara dengan: conditional rendering di dashboard-layout.tsx
     $adminMenus = [
@@ -45,6 +45,16 @@ function renderSidebar(string $role, string $activeView, string $userName, strin
     if ($isDriver) {
         // Sisipkan Jadwal Tugas sebelum Riwayat Pengajuan
         array_splice($userMenus, 8, 0, [['id' => 'driver_tasks', 'label' => 'Jadwal Tugas', 'icon' => 'calendar']]);
+    }
+
+    if ($isDeptManager) {
+        // Sisipkan menu Approval Departemen di urutan atas khusus Manajer Departemen
+        array_splice($userMenus, 1, 0, [[
+            'id'    => 'dept_approvals',
+            'label' => 'Approval Departemen',
+            'icon'  => 'clipboard-check',
+            'badge' => 'dept_approval_count',
+        ]]);
     }
 
     if ($_SESSION['role'] === 'admin') {
@@ -104,7 +114,7 @@ function renderSidebar(string $role, string $activeView, string $userName, strin
         'supervisor' => 'Supervisor FMD',
         'superadmin' => 'Super Administrator',
         'super admin'=> 'Super Administrator', 
-        default      => 'Staff / User',
+        default      => $isDeptManager ? 'Manajer Departemen' : 'Staff / User',
     };
     ?>
 

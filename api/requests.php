@@ -51,6 +51,68 @@ function getCallerEmployeeFullName(mysqli $conn): string {
 }
 
 /**
+ * Normalisasi nama unit/departemen untuk pencocokan Manajer Departemen.
+ */
+function normalizeDeptUnitName(string $rawUnit): string {
+    $clean = strtolower(trim(str_ireplace(['divisi', 'bagian', 'unit', 'departemen', 'department'], '', $rawUnit)));
+    $clean = preg_replace('/\s+/', ' ', $clean);
+    if ($clean === 'hrd') {
+        $clean = 'hrad';
+    }
+    return trim($clean);
+}
+
+/**
+ * Cek apakah dua nama unit/departemen merujuk pada departemen yang sama.
+ */
+function doesUnitMatchManagerDept(string $applicantUnit, string $managerDept): bool {
+    $cReq = normalizeDeptUnitName($applicantUnit);
+    $cMgr = normalizeDeptUnitName($managerDept);
+    if ($cReq === '' || $cMgr === '') {
+        return false;
+    }
+    return $cReq === $cMgr || strpos($cReq, $cMgr) !== false || strpos($cMgr, $cReq) !== false;
+}
+
+/**
+ * Ambil informasi apakah user yang sedang login merupakan Manajer Departemen / Direktur / Pejabat.
+ */
+function getCallerDepartmentManagerInfo(mysqli $conn): array {
+    $dept  = trim((string)($_SESSION['department'] ?? ''));
+    $title = trim((string)($_SESSION['role_title'] ?? ''));
+    $pos   = '';
+    $empId = (int)($_SESSION['employee_id'] ?? 0);
+
+    if ($empId > 0 && ($dept === '' || $title === '')) {
+        $stmtEmp = $conn->prepare("SELECT department, role_title, position FROM employees WHERE id = ? LIMIT 1");
+        if ($stmtEmp) {
+            $stmtEmp->bind_param("i", $empId);
+            $stmtEmp->execute();
+            if ($rowEmp = $stmtEmp->get_result()->fetch_assoc()) {
+                if ($dept === '')  $dept  = trim((string)($rowEmp['department'] ?? ''));
+                if ($title === '') $title = trim((string)($rowEmp['role_title'] ?? ''));
+                $pos = trim((string)($rowEmp['position'] ?? ''));
+            }
+            $stmtEmp->close();
+        }
+    }
+
+    $combinedTitle = strtolower($title . ' ' . $pos);
+    $isMgrTitle = (
+        strpos($combinedTitle, 'manajer') !== false ||
+        strpos($combinedTitle, 'manager') !== false ||
+        strpos($combinedTitle, 'direktur') !== false ||
+        strpos($combinedTitle, 'pejabat') !== false
+    );
+
+    return [
+        'is_manager' => ($isMgrTitle && $dept !== ''),
+        'department' => $dept,
+        'role_title' => $title !== '' ? $title : $pos,
+    ];
+}
+
+/**
  * Parse string nama teknisi perbaikan (delimiter baru '; ' maupun koma lama,
  * termasuk nama bergelar yang mengandung koma seperti "Alfi Dwi Nugroho, A.Md").
  */
@@ -363,6 +425,29 @@ switch ($action) {
         $stmt->execute();
         $res = $stmt->get_result();
         echo json_encode($res ? $res->fetch_all(MYSQLI_ASSOC) : []);
+        break;
+
+    case 'get_dept_item2_requests':
+        $mgrInfo  = getCallerDepartmentManagerInfo($conn);
+        $cRole    = strtolower(trim((string)($_SESSION['role'] ?? '')));
+        $isSupAdm = in_array($cRole, ['superadmin', 'super admin'], true);
+
+        if (!$mgrInfo['is_manager'] && !$isSupAdm) {
+            echo json_encode([]);
+            break;
+        }
+
+        $resDept = $conn->query("SELECT id, user_id, applicant_name, applicant_unit, purpose, items_json, status, note, created_at FROM item_requests ORDER BY created_at DESC LIMIT 200");
+        $allDeptRows = $resDept ? $resDept->fetch_all(MYSQLI_ASSOC) : [];
+        if ($isSupAdm && $mgrInfo['department'] === '') {
+            echo json_encode($allDeptRows);
+            break;
+        }
+
+        $filteredDeptRows = array_values(array_filter($allDeptRows, static function ($row) use ($mgrInfo) {
+            return doesUnitMatchManagerDept((string)($row['applicant_unit'] ?? ''), $mgrInfo['department']);
+        }));
+        echo json_encode($filteredDeptRows);
         break;
 
     case 'get_driver_tasks':
@@ -688,6 +773,27 @@ switch ($action) {
         // Hanya PIC/Admin/SuperAdmin (bukan user/driver biasa) yang dapat mengubah status ke ready_for_user
         if ($newStatus === 'ready_for_user' && $callerRole === 'user' && !$isSuperAdminUser) {
             jsonResponse(false, 'Pelaporan kesiapan (Ready for User) dilakukan oleh PIC/Admin.');
+        }
+
+        // Validasi hak akses Manajer Departemen saat memproses Permintaan Barang (Item2) dari akun ber-role 'user'
+        if ($type === 'Item2' && $callerRole === 'user' && !$isSuperAdminUser && in_array($prevStatusBeforeUpdate, ['waiting_manager_unit', 'pending'], true) && in_array($newStatus, ['verified', 'rejected'], true)) {
+            $mgrCheck = getCallerDepartmentManagerInfo($conn);
+            $stmtUnitChk = $conn->prepare("SELECT applicant_unit FROM item_requests WHERE id = ? LIMIT 1");
+            $reqUnitVal = '';
+            if ($stmtUnitChk) {
+                $stmtUnitChk->bind_param("i", $id);
+                $stmtUnitChk->execute();
+                if ($rU = $stmtUnitChk->get_result()->fetch_assoc()) {
+                    $reqUnitVal = (string)($rU['applicant_unit'] ?? '');
+                }
+                $stmtUnitChk->close();
+            }
+            if (!$mgrCheck['is_manager'] || !doesUnitMatchManagerDept($reqUnitVal, $mgrCheck['department'])) {
+                jsonResponse(false, 'Anda tidak memiliki hak akses Manajer Departemen untuk memproses pengajuan unit ini.');
+            }
+            if ($newStatus === 'rejected' && trim($noteInput) === '') {
+                jsonResponse(false, 'Harap isi alasan penolakan pada catatan.');
+            }
         }
 
         // Otomatisasi teks ketika Manajer Departemen Approve Item2 (waiting_manager_unit -> verified)
@@ -1077,7 +1183,7 @@ switch ($action) {
                     foreach ($techList as $singleTech) {
                         if (!$singleTech || $singleTech === 'TANPA_TEKNISI') continue;
 
-                        $stmtTech = $conn->prepare("SELECT u.whatsapp_number, u.telegram_chat_id FROM users u INNER JOIN employees e ON u.employee_id = e.id WHERE e.full_name = ? OR e.nip_nik = ? LIMIT 1");
+                        $stmtTech = $conn->prepare("SELECT u.whatsapp_number, u.telegram_chat_id FROM users u INNER JOIN employees e ON u.employee_id = e.id WHERE UPPER(TRIM(e.full_name)) = UPPER(TRIM(?)) OR TRIM(e.nip_nik) = TRIM(?) ORDER BY (u.whatsapp_number IS NOT NULL AND u.whatsapp_number != '') DESC, u.id ASC LIMIT 1");
                         $stmtTech->bind_param("ss", $singleTech, $singleTech);
                         $stmtTech->execute();
                         $techRow = $stmtTech->get_result()->fetch_assoc();

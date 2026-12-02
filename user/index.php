@@ -17,16 +17,33 @@ $waNumber   = $session['whatsapp_number'];
 $waApikey   = $session['callmebot_apikey'];
 
 $isDriver = false;
+$isDeptManager = false;
+$userRoleTitle = $_SESSION['role_title'] ?? '';
 global $conn;
-if (isset($_SESSION['employee_id'])) {
-    $stmtD = $conn->prepare("SELECT position FROM employees WHERE id = ?");
+if (isset($_SESSION['employee_id']) && $_SESSION['employee_id']) {
+    $stmtD = $conn->prepare("SELECT position, role_title, department FROM employees WHERE id = ?");
     $stmtD->bind_param("i", $_SESSION['employee_id']);
     $stmtD->execute();
     $resD = $stmtD->get_result();
     if ($rowD = $resD->fetch_assoc()) {
-        $pos = strtolower($rowD['position']);
+        $pos = strtolower($rowD['position'] ?? '');
         if (strpos($pos, 'driver') !== false || strpos($pos, 'pengemudi') !== false) {
             $isDriver = true;
+        }
+        if (empty($userRoleTitle)) {
+            $userRoleTitle = $rowD['role_title'] ?? '';
+        }
+        if (empty($dept)) {
+            $dept = $rowD['department'] ?? '';
+        }
+        $combinedTitle = strtolower(trim(($rowD['role_title'] ?? '') . ' ' . ($rowD['position'] ?? '')));
+        if ($dept !== '' && (
+            strpos($combinedTitle, 'manajer') !== false ||
+            strpos($combinedTitle, 'manager') !== false ||
+            strpos($combinedTitle, 'direktur') !== false ||
+            strpos($combinedTitle, 'pejabat') !== false
+        )) {
+            $isDeptManager = true;
         }
     }
     $stmtD->close();
@@ -375,7 +392,7 @@ renderPageHead('Dashboard User');
   </div>
 
 <div class="app-layout">
-  <?php renderSidebar('user', 'dashboard', $userName, '../', $isDriver); ?>
+  <?php renderSidebar('user', 'dashboard', $userName, '../', $isDriver, $isDeptManager); ?>
 
 
 
@@ -446,6 +463,29 @@ renderPageHead('Dashboard User');
   </div>
 </div>
 
+<!-- MODAL: APPROVAL MANAJER DEPARTEMEN -->
+<div class="modal-overlay" id="modal-dept-approval">
+  <div class="modal">
+    <div class="modal-header">
+      <h3 class="modal-title" id="modal-dept-approval-title">Konfirmasi Persetujuan Departemen</h3>
+      <button class="modal-close modal-close-btn" onclick="Modal.close('modal-dept-approval')">
+        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <div id="modal-dept-approval-summary" style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:0.5rem; padding:0.85rem; margin-bottom:1rem; font-size:0.85rem;"></div>
+      <div class="form-group">
+        <label class="form-label" id="modal-dept-note-label">Catatan Manajer Departemen (Opsional)</label>
+        <textarea id="dept-approval-note" class="form-textarea" rows="3" placeholder="Tambahkan catatan jika diperlukan..."></textarea>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-outline" onclick="Modal.close('modal-dept-approval')">Batal</button>
+      <button class="btn btn-primary" id="btn-submit-dept-approval">Konfirmasi</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast-container"></div>
 <script src="../assets/js/main.js"></script>
 <script src="../assets/js/tele.js"></script>
@@ -458,10 +498,14 @@ let USER_WA_NUMBER = <?= json_encode($waNumber) ?>;
 let USER_WA_APIKEY = <?= json_encode($waApikey) ?>;
 const API_BASE  = '<?= BASE_URL ?>/api/';
 const IS_DRIVER = <?= $isDriver ? 'true' : 'false' ?>;
+const IS_DEPT_MANAGER = <?= $isDeptManager ? 'true' : 'false' ?>;
+const USER_ROLE_TITLE = <?= json_encode($userRoleTitle) ?>;
 
 let myVehicle=[], myRoom=[], myDormitory=[], myZoom=[], myRepair=[], myItem=[], myItem2=[];
 let allVehicle= [], allRoom  = [], allDormitory = [], allZoom  = [], allRepair = [];
 let myDriverTasks = [];
+let deptItem2Requests = [];
+let deptFilterMode = 'pending';
 let currentRequests = [];
 let currentPage = 1;
 let itemsPerPage = 10;
@@ -491,33 +535,54 @@ function renderNotifDropdown() {
   // Take top 10 most recent
   const recentUpdates = processed.slice(0, 10);
 
-  if (recentUpdates.length === 0) {
+  // Khusus Manajer Departemen: tambahkan pengajuan barang staf yang menunggu persetujuan
+  const pendingDeptApprovals = (typeof IS_DEPT_MANAGER !== 'undefined' && IS_DEPT_MANAGER)
+    ? (deptItem2Requests || []).filter(r => r.status === 'waiting_manager_unit' || r.status === 'pending')
+    : [];
+
+  const totalNotifCount = pendingDeptApprovals.length + recentUpdates.length;
+
+  if (totalNotifCount === 0) {
     container.innerHTML = `<div class="notif-empty">Belum ada pembaruan status untuk pengajuan Anda.</div>`;
     if (badge) badge.style.display = 'none';
     if (headerCount) headerCount.textContent = '0 Baru';
     return;
   }
 
-  // Update badge with count of non-pending but relatively new items
-  // For now, let's just show the count of processed items if any
-  const notifCount = recentUpdates.length;
   if (badge) {
-    badge.textContent = notifCount;
+    badge.textContent = totalNotifCount;
     badge.style.display = 'flex';
   }
-  if (headerCount) headerCount.textContent = `${notifCount} Info Baru`;
+  if (headerCount) headerCount.textContent = `${totalNotifCount} Info Baru`;
 
-  container.innerHTML = recentUpdates.map(r => {
+  const deptHtml = pendingDeptApprovals.slice(0, 6).map(r => {
+    const safeCreated = (r.created_at && r.created_at.includes(' ')) ? r.created_at.replace(' ', 'T') : r.created_at;
+    const d = new Date(safeCreated);
+    const dateStr = isNaN(d) ? '' : d.toLocaleDateString('id-ID', { day: 'numeric', month: 'short' });
+    return `
+      <div class="notif-item" style="background:#faf5ff;" onclick="openReportDetail(${r.id}, 'item2')">
+        <div class="notif-item-top">
+          <span class="notif-type-badge" style="background:#ede9fe; color:#6d28d9;">APPROVAL DEPT</span>
+          <span class="notif-date">${dateStr}</span>
+        </div>
+        <div class="notif-title">📦 ${r.applicant_name || 'Staf'} (#BRG-${r.id})</div>
+        <div class="notif-subtitle">Menunggu persetujuan Anda sebagai Manajer ${r.applicant_unit || ''}</div>
+      </div>
+    `;
+  }).join('');
+
+  container.innerHTML = deptHtml + recentUpdates.map(r => {
     const safeCreated = (r.created_at && r.created_at.includes(' ')) ? r.created_at.replace(' ', 'T') : r.created_at;
     const d = new Date(safeCreated);
     const dateStr = d.toLocaleDateString('id-ID', { day: 'numeric', month: 'short' });
-    const typeLabel = { Vehicle:'Mobil', Room:'Ruang', Dormitory:'Dormitory', Zoom:'Zoom', Repair:'Perbaikan', Item:'Barang' }[r._type] || r._type;
+    const typeLabel = { Vehicle:'Mobil', Room:'Ruang', Dormitory:'Dormitory', Zoom:'Zoom', Repair:'Perbaikan', Item:'Barang', Item2:'Permintaan Brg' }[r._type] || r._type;
     const detail = r._type === 'Vehicle' ? (VEHICLE_MAP[r.vehicle_id] || 'Mobilitas') :
                    r._type === 'Room'    ? r.room_id :
                    r._type === 'Dormitory' ? r.dormitory_id :
                    r._type === 'Zoom'    ? r.zoom_account_id :
                    r._type === 'Repair'  ? r.location_detail :
-                   r._type === 'Item'    ? r.item_name : '-';
+                   r._type === 'Item'    ? r.item_name :
+                   r._type === 'Item2'   ? (r.purpose || `Permintaan #${r.id}`) : '-';
     
     return `
       <div class="notif-item" onclick="openReportDetail(${r.id}, '${r._type.toLowerCase()}')">
@@ -612,8 +677,15 @@ async function loadMyData(silent = false) {
       api(API_BASE + 'requests.php?action=get_repair'),
       api(API_BASE + 'requests.php?action=get_inv_items').catch(e => null),
     ];
+    let driverIdx = -1;
+    let deptMgrIdx = -1;
     if (typeof IS_DRIVER !== 'undefined' && IS_DRIVER) {
+      driverIdx = fetchPromises.length;
       fetchPromises.push(api(API_BASE + 'requests.php?action=get_driver_tasks'));
+    }
+    if (typeof IS_DEPT_MANAGER !== 'undefined' && IS_DEPT_MANAGER) {
+      deptMgrIdx = fetchPromises.length;
+      fetchPromises.push(api(API_BASE + 'requests.php?action=get_dept_item2_requests').catch(() => []));
     }
     const resArray = await Promise.all(fetchPromises);
     const [v,r,d,z,rep,itm,itm2, av, ar, ad, az, arep, invItemsFresh] = resArray;
@@ -636,8 +708,12 @@ async function loadMyData(silent = false) {
     allDormitory = Array.isArray(ad) ? ad : [];
     allZoom   = Array.isArray(az)  ? az  : [];
     allRepair = Array.isArray(arep)? arep: [];
-    if (typeof IS_DRIVER !== 'undefined' && IS_DRIVER && resArray.length >= 14) {
-      myDriverTasks = Array.isArray(resArray[13]) ? resArray[13] : [];
+    if (driverIdx >= 0) {
+      myDriverTasks = Array.isArray(resArray[driverIdx]) ? resArray[driverIdx] : [];
+    }
+    if (deptMgrIdx >= 0) {
+      deptItem2Requests = Array.isArray(resArray[deptMgrIdx]) ? resArray[deptMgrIdx] : [];
+      updateDeptApprovalSidebarBadge();
     }
 
     currentRequests = [
@@ -658,6 +734,8 @@ async function loadMyData(silent = false) {
             if (status === 'all') {
                 document.getElementById('my-reports-body').innerHTML = renderMyReportsRows(currentRequests, currentPage);
             }
+        } else if (window._currentView === 'dept_approvals' && !document.getElementById('dept-approval-search')?.value) {
+            filterDeptApprovals();
         } else if (window._currentView === 'dashboard') {
             // Update dashboard counts silently if needed
             const pending = currentRequests.filter(r=>['pending','waiting_manager_unit','verified','waiting_manager_fmd','waiting_manager_fad','waiting_ppk','waiting_bod','approved_waiting_fund','in-progress'].includes(r.status)).length;
@@ -682,7 +760,7 @@ async function loadMyData(silent = false) {
 
 function switchView(viewId) {
   document.querySelectorAll('.nav-item').forEach(el => el.classList.toggle('active', el.dataset.view === viewId));
-  const titles = { dashboard:'Dashboard', vehicle:'Permohonan Kendaraan Dinas', room:'Ruangan', dormitory:'Dormitory', zoom:'Zoom Meeting', repair:'Perbaikan Fasilitas', item:'Peminjaman Barang', item2:'Permintaan Barang', driver_tasks:'Jadwal Tugas', my_reports:'Riwayat Pengajuan', profile:'Profil', detail_pengajuan: 'Detail Pengajuan' };
+  const titles = { dashboard:'Dashboard', dept_approvals:'Approval Permintaan Barang Departemen', vehicle:'Permohonan Kendaraan Dinas', room:'Ruangan', dormitory:'Dormitory', zoom:'Zoom Meeting', repair:'Perbaikan Fasilitas', item:'Peminjaman Barang', item2:'Permintaan Barang', driver_tasks:'Jadwal Tugas', my_reports:'Riwayat Pengajuan', profile:'Profil', detail_pengajuan: 'Detail Pengajuan' };
   const titleEl = document.getElementById('page-title');
   if (titleEl) titleEl.textContent = titles[viewId] || viewId;
   previousView = window._currentView || 'dashboard';
@@ -710,6 +788,7 @@ function renderCurrentView() {
   const ct   = document.getElementById('view-container');
   switch(view) {
     case 'dashboard':   ct.innerHTML = renderDashboard();          break;
+    case 'dept_approvals': ct.innerHTML = renderDeptApprovals();   break;
     case 'vehicle':     ct.innerHTML = renderServicePage('vehicle');break;
     case 'room':        ct.innerHTML = renderServicePage('room');   break;
     case 'dormitory':   ct.innerHTML = renderServicePage('dormitory');   break;
@@ -732,11 +811,41 @@ function renderDashboard() {
   const done     = all.filter(r=>['completed','returned'].includes(r.status)).length;
   const recent   = all.sort((a,b)=>new Date(b.created_at)-new Date(a.created_at)).slice(0,4);
 
+  const deptPendingCount = (typeof IS_DEPT_MANAGER !== 'undefined' && IS_DEPT_MANAGER)
+    ? (deptItem2Requests || []).filter(r => r.status === 'waiting_manager_unit' || r.status === 'pending').length
+    : 0;
+
+  const deptBannerHtml = (typeof IS_DEPT_MANAGER !== 'undefined' && IS_DEPT_MANAGER) ? `
+    <div class="card" style="margin-bottom:1.25rem; border-left:4px solid #7c3aed; background:${deptPendingCount > 0 ? '#faf5ff' : '#ffffff'};">
+      <div class="card-body" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:1rem; padding:1rem 1.25rem;">
+        <div style="display:flex; align-items:center; gap:0.85rem;">
+          <div style="width:42px; height:42px; border-radius:0.65rem; background:#ede9fe; color:#6d28d9; display:flex; align-items:center; justify-content:center; font-size:1.25rem; flex-shrink:0;">👔</div>
+          <div>
+            <div style="font-weight:700; color:#1e293b; font-size:0.95rem;">
+              ${deptPendingCount > 0
+                ? `Ada <span style="color:#6d28d9;">${deptPendingCount} Permintaan Barang</span> Staf Departemen ${USER_DEPT || ''} Menunggu Persetujuan Anda`
+                : `Panel Persetujuan Manajer Departemen (${USER_DEPT || ''})`}
+            </div>
+            <div style="font-size:0.8rem; color:#64748b;">
+              ${deptPendingCount > 0
+                ? 'Silakan periksa dan setujui pengajuan agar dapat diteruskan ke PIC Gudang FMD.'
+                : 'Saat ini tidak ada permintaan barang staf yang menunggu persetujuan Anda.'}
+            </div>
+          </div>
+        </div>
+        <button class="btn btn-primary btn-sm" style="background:#7c3aed; border-color:#7c3aed;" onclick="switchView('dept_approvals')">
+          ${deptPendingCount > 0 ? `Proses Sekarang (${deptPendingCount})` : 'Lihat Riwayat Unit'}
+        </button>
+      </div>
+    </div>
+  ` : '';
+
   return `
   <div class="page-header">
     <h1>Selamat Datang, ${USER_NAME.split(' ')[0]}!</h1>
     <p>Dashboard layanan fasilitas SEAMEO BIOTROP</p>
   </div>
+  ${deptBannerHtml}
   <div class="stats-grid">
     <div class="stat-card border-left-blue">
       <div class="stat-label">Total Pengajuan</div>
@@ -2389,10 +2498,10 @@ async function doSubmitForm() {
 
 // ===== OPEN REPORT DETAIL =====
 function openReportDetail(id, type) {
-  const dataMap = { vehicle:allVehicle, room:allRoom, zoom:allZoom, repair:myRepair, item:myItem, item2:myItem2 };
-  // Since allVehicle, allRoom, allZoom contain all data, we use those for details to be safe
-  // For repair, item, item2, we use the user's list as they contain what they need
-  const rows = dataMap[type] || [];
+  const mergedItem2 = [...myItem2, ...(deptItem2Requests || []).filter(d => !myItem2.some(m => String(m.id) === String(d.id)))];
+  const dataMap = { vehicle:allVehicle, room:allRoom, dormitory:allDormitory, zoom:allZoom, repair:myRepair, item:myItem, item2:mergedItem2 };
+  const normKey = (type || '').toLowerCase();
+  const rows = dataMap[normKey] || [];
   const r = rows.find(x => String(x.id) === String(id));
   if (!r) {
     Toast.error('Data pengajuan tidak ditemukan.');
@@ -2400,8 +2509,8 @@ function openReportDetail(id, type) {
   }
 
   // Ensure type is set correctly for notification tracking
-  const typeMap = { vehicle:'Vehicle', room:'Room', zoom:'Zoom', repair:'Repair', item:'Item' };
-  r._type = typeMap[type.toLowerCase()] || type;
+  const typeMap = { vehicle:'Vehicle', room:'Room', dormitory:'Dormitory', zoom:'Zoom', repair:'Repair', item:'Item', item2:'Item2' };
+  r._type = typeMap[normKey] || type;
   if (!r.type) r.type = r._type;
   
   currentDetailReq = r;
@@ -2635,10 +2744,20 @@ function buildDetailFooter(req) {
   const type = (req._type || req.type || '').toLowerCase();
   const isReadyForUser = (req.status === 'ready_for_user' || req.status === 'approved');
   const isNotRepair = type !== 'repair';
+  const isOwnItem2 = type !== 'item2' || myItem2.some(m => String(m.id) === String(req.id));
+  const canDeptMgrApprove = (typeof IS_DEPT_MANAGER !== 'undefined' && IS_DEPT_MANAGER)
+    && type === 'item2'
+    && (req.status === 'waiting_manager_unit' || req.status === 'pending')
+    && (deptItem2Requests || []).some(d => String(d.id) === String(req.id));
   
   let html = `<button class="btn btn-outline" onclick="switchView(previousView || 'dashboard')">Tutup</button>`;
-  
-  if (isReadyForUser && isNotRepair) {
+
+  if (canDeptMgrApprove) {
+    html = `
+      <button class="btn btn-success" onclick="openDeptProcessModal(${req.id}, 'verified')">✓ Setujui (ke PIC Gudang)</button>
+      <button class="btn btn-danger" onclick="openDeptProcessModal(${req.id}, 'rejected')">✕ Tolak</button>
+    ` + html;
+  } else if (isReadyForUser && isNotRepair && isOwnItem2) {
     html = `
       <button class="btn btn-success" onclick="completeRequest(${req.id}, '${req._type || req.type}')">
         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="margin-right:0.3rem;"><polyline points="20 6 9 17 4 12"/></svg>
@@ -3929,6 +4048,242 @@ Berikut detail penugasan pengemudi Anda:
       Modal.open('driver-task-info-modal');
   }
 };
+
+function updateDeptApprovalSidebarBadge() {
+  const badgeEl = document.getElementById('dept_approval_count');
+  if (!badgeEl) return;
+  const cnt = (deptItem2Requests || []).filter(r => r.status === 'waiting_manager_unit' || r.status === 'pending').length;
+  badgeEl.textContent = cnt;
+  if (cnt > 0) {
+    badgeEl.style.display = 'inline-flex';
+    badgeEl.style.backgroundColor = '#7c3aed';
+    badgeEl.style.color = '#ffffff';
+  } else {
+    badgeEl.style.display = 'none';
+  }
+}
+
+function renderDeptApprovals() {
+  const pendingCount = (deptItem2Requests || []).filter(r => r.status === 'waiting_manager_unit' || r.status === 'pending').length;
+  const allCount = (deptItem2Requests || []).length;
+
+  setTimeout(() => filterDeptApprovals(), 20);
+
+  return `
+    <div class="page-header">
+      <h1>Approval Permintaan Barang (${USER_DEPT || 'Departemen'})</h1>
+      <p>Periksa dan setujui pengajuan permintaan barang staf departemen Anda sebelum diteruskan ke PIC Gudang FMD.</p>
+    </div>
+
+    <div class="card">
+      <div class="card-header" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.75rem;">
+        <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
+          <button type="button" id="btn-dept-tab-pending" class="btn btn-sm ${deptFilterMode === 'pending' ? 'btn-primary' : 'btn-outline'}" onclick="deptFilterMode='pending'; filterDeptApprovals();">
+            Menunggu Persetujuan (${pendingCount})
+          </button>
+          <button type="button" id="btn-dept-tab-all" class="btn btn-sm ${deptFilterMode === 'all' ? 'btn-primary' : 'btn-outline'}" onclick="deptFilterMode='all'; filterDeptApprovals();">
+            Semua Riwayat Unit (${allCount})
+          </button>
+        </div>
+        <div style="min-width:240px;">
+          <input type="text" id="dept-approval-search" class="form-input" placeholder="Cari pemohon, barang, keperluan..." oninput="filterDeptApprovals()">
+        </div>
+      </div>
+      <div class="card-body" style="padding:0;">
+        <div class="table-responsive">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>ID & Tanggal</th>
+                <th>Pemohon</th>
+                <th>Daftar Barang</th>
+                <th>Keperluan</th>
+                <th>Status</th>
+                <th style="text-align:center; width:210px;">Tindakan</th>
+              </tr>
+            </thead>
+            <tbody id="dept-approval-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function filterDeptApprovals() {
+  const tbody = document.getElementById('dept-approval-tbody');
+  if (!tbody) return;
+
+  const btnPending = document.getElementById('btn-dept-tab-pending');
+  const btnAll = document.getElementById('btn-dept-tab-all');
+  if (btnPending && btnAll) {
+    btnPending.className = `btn btn-sm ${deptFilterMode === 'pending' ? 'btn-primary' : 'btn-outline'}`;
+    btnAll.className = `btn btn-sm ${deptFilterMode === 'all' ? 'btn-primary' : 'btn-outline'}`;
+  }
+
+  const q = ((document.getElementById('dept-approval-search') || {}).value || '').toLowerCase().trim();
+  let rows = [...(deptItem2Requests || [])];
+
+  if (deptFilterMode === 'pending') {
+    rows = rows.filter(r => r.status === 'waiting_manager_unit' || r.status === 'pending');
+  }
+
+  if (q) {
+    rows = rows.filter(r => {
+      const hay = `${r.id} ${r.applicant_name || ''} ${r.applicant_unit || ''} ${r.purpose || ''} ${r.items_json || ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }
+
+  if (rows.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:2.5rem; color:#64748b;">
+      ${deptFilterMode === 'pending'
+        ? 'Tidak ada permintaan barang staf yang menunggu persetujuan saat ini.'
+        : 'Belum ada data permintaan barang pada departemen ini.'}
+    </td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = rows.map(r => {
+    let itemsHtml = '-';
+    try {
+      const parsed = JSON.parse(r.items_json || '[]');
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        itemsHtml = `<ul style="margin:0; padding-left:1.1rem; font-size:0.82rem;">` +
+          parsed.map(it => `<li>${escapeHtml(it.name || '-')} <strong>(${it.quantity || 1}x)</strong></li>`).join('') +
+          `</ul>`;
+      }
+    } catch (e) {}
+
+    const canAct = (r.status === 'waiting_manager_unit' || r.status === 'pending');
+    const actionHtml = canAct ? `
+      <div style="display:flex; gap:0.35rem; justify-content:center; flex-wrap:wrap;">
+        <button class="btn btn-success btn-sm" onclick="openDeptProcessModal(${r.id}, 'verified')">✓ Setujui</button>
+        <button class="btn btn-danger btn-sm" onclick="openDeptProcessModal(${r.id}, 'rejected')">✕ Tolak</button>
+        <button class="btn btn-outline btn-sm" onclick="openReportDetail(${r.id}, 'item2')">Detail</button>
+      </div>
+    ` : `
+      <div style="text-align:center;">
+        <button class="btn btn-outline btn-sm" onclick="openReportDetail(${r.id}, 'item2')">Lihat Detail</button>
+      </div>
+    `;
+
+    return `
+      <tr>
+        <td>
+          <div style="font-weight:700; color:#1e293b;">#BRG-${r.id}</div>
+          <div style="font-size:0.75rem; color:#64748b;">${formatDate(r.created_at, true) || '-'}</div>
+        </td>
+        <td>
+          <div style="font-weight:600; color:#1e293b;">${escapeHtml(r.applicant_name || '-')}</div>
+          <div style="font-size:0.75rem; color:#64748b;">${escapeHtml(r.applicant_unit || '-')}</div>
+        </td>
+        <td>${itemsHtml}</td>
+        <td style="font-size:0.85rem; color:#334155;">${escapeHtml(r.purpose || '-')}</td>
+        <td>${getStatusBadge(r.status)}</td>
+        <td>${actionHtml}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function openDeptProcessModal(id, targetStatus) {
+  const req = (deptItem2Requests || []).find(r => String(r.id) === String(id));
+  if (!req) {
+    Toast.error('Data pengajuan tidak ditemukan.');
+    return;
+  }
+
+  const isApprove = targetStatus === 'verified';
+  const titleEl = document.getElementById('modal-dept-approval-title');
+  const summaryEl = document.getElementById('modal-dept-approval-summary');
+  const noteLabelEl = document.getElementById('modal-dept-note-label');
+  const noteInputEl = document.getElementById('dept-approval-note');
+  const submitBtn = document.getElementById('btn-submit-dept-approval');
+
+  if (titleEl) {
+    titleEl.textContent = isApprove
+      ? `Setujui Permintaan Barang #BRG-${req.id}`
+      : `Tolak Permintaan Barang #BRG-${req.id}`;
+  }
+
+  let itemsPreview = '-';
+  try {
+    const arr = JSON.parse(req.items_json || '[]');
+    if (Array.isArray(arr) && arr.length > 0) {
+      itemsPreview = arr.map(i => `${escapeHtml(i.name || '-')} (${i.quantity || 1}x)`).join(', ');
+    }
+  } catch (e) {}
+
+  if (summaryEl) {
+    summaryEl.innerHTML = `
+      <div><strong>Pemohon:</strong> ${escapeHtml(req.applicant_name || '-')} (${escapeHtml(req.applicant_unit || '-')})</div>
+      <div style="margin-top:0.25rem;"><strong>Keperluan:</strong> ${escapeHtml(req.purpose || '-')}</div>
+      <div style="margin-top:0.25rem;"><strong>Barang:</strong> ${itemsPreview}</div>
+    `;
+  }
+
+  if (noteLabelEl) {
+    noteLabelEl.textContent = isApprove
+      ? 'Catatan Manajer Departemen (Opsional)'
+      : 'Alasan Penolakan (Wajib Diisi)';
+  }
+  if (noteInputEl) {
+    noteInputEl.value = '';
+    noteInputEl.placeholder = isApprove
+      ? 'Opsional: tambahkan catatan persetujuan untuk PIC Gudang...'
+      : 'Tuliskan alasan penolakan permintaan barang ini...';
+  }
+
+  if (submitBtn) {
+    submitBtn.className = isApprove ? 'btn btn-success' : 'btn btn-danger';
+    submitBtn.textContent = isApprove ? '✓ Setujui & Teruskan ke Gudang' : '✕ Tolak Pengajuan';
+    submitBtn.onclick = async () => {
+      const noteVal = (noteInputEl ? noteInputEl.value : '').trim();
+      if (!isApprove && !noteVal) {
+        Toast.error('Harap isi alasan penolakan terlebih dahulu.');
+        return;
+      }
+
+      submitBtn.disabled = true;
+      const oldLabel = submitBtn.textContent;
+      submitBtn.textContent = 'Memproses...';
+
+      const res = await apiPost(API_BASE + 'requests.php', {
+        action: 'update_status',
+        id: req.id,
+        type: 'Item2',
+        status: targetStatus,
+        note: noteVal,
+        prev_note: req.note || ''
+      });
+
+      submitBtn.disabled = false;
+      submitBtn.textContent = oldLabel;
+
+      if (res.success) {
+        Toast.success(isApprove
+          ? `Permintaan #BRG-${req.id} disetujui dan diteruskan ke PIC Gudang!`
+          : `Permintaan #BRG-${req.id} telah ditolak.`);
+        Modal.close('modal-dept-approval');
+        await loadMyData();
+        if (window._currentView === 'detail_pengajuan') {
+          const updated = (deptItem2Requests || []).find(x => String(x.id) === String(req.id));
+          if (updated) {
+            updated._type = 'Item2';
+            updated.type = 'Item2';
+            currentDetailReq = updated;
+          }
+          renderCurrentView();
+        }
+      } else {
+        Toast.error(res.message || 'Gagal memproses pengajuan.');
+      }
+    };
+  }
+
+  Modal.open('modal-dept-approval');
+}
 
 function renderDriverTasks() {
   setTimeout(() => { renderDriverCalGrid(); }, 50);
